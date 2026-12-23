@@ -1,0 +1,39 @@
+name: TH-REMOTE-004 native qualification (review only)
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'qualification/th-remote-004/native-measurement-checks.patch'
+      - '.github/workflows/th-remote-004-qualification.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    name: Compile candidate and run synthetic measurement checks
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out review branch
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Apply candidate patch to disposable CI checkout
+        shell: pwsh
+        run: |
+          git apply --check qualification/th-remote-004/native-measurement-checks.patch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git apply qualification/th-remote-004/native-measurement-checks.patch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Restore WPF solution
+        run: dotnet restore .\SignalScan.TechnicianConsole.sln
+      - name: Build patched WPF solution
+        run: dotnet build .\SignalScan.TechnicianConsole.sln --configuration Release --no-restore
+      - name: Execute synthetic projection tests (no hardware scans)
+        run: dotnet run --project .\tests\SignalScan.MeasurementChecks\SignalScan.MeasurementChecks.csproj --configuration Release

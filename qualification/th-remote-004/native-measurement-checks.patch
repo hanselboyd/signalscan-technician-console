@@ -1,0 +1,150 @@
+--- /dev/null
++++ b/src/SignalScan.TechnicianConsole/Models/DiagnosticMeasurements.cs
+@@ -0,0 +1,24 @@
++namespace SignalScan.TechnicianConsole.Models;
++
++// Typed values are captured before any culture-dependent display formatting.
++// This is a local-only projection: it makes no scan, file or network calls.
++public sealed record DiagnosticMeasurements(double? CpuPercent, double? MemoryPercent, double? DiskFreePercent)
++{
++    public static bool Valid(double? value) =>
++        value is double number && double.IsFinite(number) && number >= 0 && number <= 100;
++
++    public static double? LowestCompleteDrivePercent(IReadOnlyList<FixedDriveProfile> drives)
++    {
++        if (drives.Count == 0 || drives.Any(d => !Valid(d.FreePercentRaw))) return null;
++        return drives.Min(d => d.FreePercentRaw!.Value);
++    }
++
++    public IReadOnlyDictionary<string, double> ToObservations()
++    {
++        var result = new Dictionary<string, double>(StringComparer.Ordinal);
++        if (Valid(CpuPercent)) result.Add("cpu_pct", CpuPercent!.Value);
++        if (Valid(MemoryPercent)) result.Add("memory_pct", MemoryPercent!.Value);
++        if (Valid(DiskFreePercent)) result.Add("disk_free_pct", DiskFreePercent!.Value);
++        return result;
++    }
++}
+--- a/src/SignalScan.TechnicianConsole/Models/FixedDriveProfile.cs
++++ b/src/SignalScan.TechnicianConsole/Models/FixedDriveProfile.cs
+@@ -5,4 +5,5 @@
+     string Format,
+     string Capacity,
+     string FreeSpace,
+-    string FreePercent);
++    string FreePercent,
++    double? FreePercentRaw = null);
+--- a/src/SignalScan.TechnicianConsole/Models/ScanResult.cs
++++ b/src/SignalScan.TechnicianConsole/Models/ScanResult.cs
+@@ -8,5 +8,6 @@
+     public required MaintenanceSnapshot MaintenanceSnapshot { get; init; }
+     public required SecuritySnapshot SecuritySnapshot { get; init; }
+     public required IReadOnlyList<DiagnosticFinding> Findings { get; init; }
++    public DiagnosticMeasurements? Measurements { get; init; }
+     public HealthStatus OverallStatus { get; init; } = HealthStatus.ReviewRequired;
+ }
+--- a/src/SignalScan.TechnicianConsole/Services/PerformanceCollector.cs
++++ b/src/SignalScan.TechnicianConsole/Services/PerformanceCollector.cs
+@@ -42,7 +42,9 @@
+             new("Performance", "Uptime/reboot attention indicator", PerformanceFindingEvaluator.EvaluateUptime(uptime), BuildUptimeDetails(uptime))
+         };
+ 
+-        return new PerformanceScan(snapshot, findings);
++        var measurements = new DiagnosticMeasurements(cpuPercent, ramUsedPercent,
++            DiagnosticMeasurements.LowestCompleteDrivePercent(profile.FixedDrives));
++        return new PerformanceScan(snapshot, findings, measurements);
+     }
+ 
+     private static double? TryGetCpuUsageSnapshot()
+@@ -193,4 +195,5 @@
+ 
+ public sealed record PerformanceScan(
+     PerformanceSnapshot Snapshot,
+-    IReadOnlyList<DiagnosticFinding> Findings);
++    IReadOnlyList<DiagnosticFinding> Findings,
++    DiagnosticMeasurements Measurements);
+--- a/src/SignalScan.TechnicianConsole/Services/ReadOnlyDiagnosticCollector.cs
++++ b/src/SignalScan.TechnicianConsole/Services/ReadOnlyDiagnosticCollector.cs
+@@ -23,6 +23,7 @@
+                 ScanTimestamp = DateTimeOffset.Now,
+                 SystemProfile = profile,
+                 PerformanceSnapshot = performance.Snapshot,
++                Measurements = performance.Measurements,
+                 MaintenanceSnapshot = maintenance.Snapshot,
+                 SecuritySnapshot = security.Snapshot,
+                 Findings = findings,
+--- a/src/SignalScan.TechnicianConsole/Services/SystemProfileCollector.cs
++++ b/src/SignalScan.TechnicianConsole/Services/SystemProfileCollector.cs
+@@ -83,12 +83,17 @@
+                     FreePercent: DiagnosticValueFormatter.Unavailable);
+             }
+ 
++            var totalBytes = drive.TotalSize;
++            var freeBytes = drive.AvailableFreeSpace;
++            double? rawFreePercent = totalBytes > 0 && freeBytes >= 0 && freeBytes <= totalBytes
++                ? (double)freeBytes * 100 / totalBytes : null;
+             return new FixedDriveProfile(
+                 Name: DiagnosticValueFormatter.NormalizeUnavailable(drive.Name),
+                 Format: DiagnosticValueFormatter.NormalizeUnavailable(drive.DriveFormat),
+-                Capacity: DiagnosticValueFormatter.FormatBytes((ulong)drive.TotalSize),
+-                FreeSpace: DiagnosticValueFormatter.FormatBytes((ulong)drive.AvailableFreeSpace),
+-                FreePercent: DiagnosticValueFormatter.FormatFreePercent((ulong)drive.TotalSize, (ulong)drive.AvailableFreeSpace));
++                Capacity: DiagnosticValueFormatter.FormatBytes((ulong)totalBytes),
++                FreeSpace: DiagnosticValueFormatter.FormatBytes((ulong)freeBytes),
++                FreePercent: DiagnosticValueFormatter.FormatFreePercent((ulong)totalBytes, (ulong)freeBytes),
++                FreePercentRaw: rawFreePercent);
+         }
+         catch
+         {
+--- /dev/null
++++ b/tests/SignalScan.MeasurementChecks/Program.cs
+@@ -0,0 +1,34 @@
++using System.Globalization;
++using SignalScan.TechnicianConsole.Models;
++
++int passed = 0;
++void Check(bool condition, string label)
++{
++    if (!condition) throw new InvalidOperationException($"FAIL: {label}");
++    passed++;
++    Console.WriteLine($"PASS: {label}");
++}
++FixedDriveProfile Drive(double? raw) => new("synthetic", "synthetic", "synthetic", "synthetic", "synthetic", raw);
++
++var projected = new DiagnosticMeasurements(94.9, 84.9, 4.99).ToObservations();
++Check(projected.Count == 3, "only three measurements");
++Check(projected["cpu_pct"] == 94.9, "CPU precision");
++Check(projected["memory_pct"] == 84.9, "RAM precision");
++Check(projected["disk_free_pct"] == 4.99, "disk precision");
++Check(DiagnosticMeasurements.LowestCompleteDrivePercent(new[] { Drive(4.99), Drive(25) }) == 4.99, "complete drive minimum");
++Check(DiagnosticMeasurements.LowestCompleteDrivePercent(new[] { Drive(4.99), Drive(null) }) is null, "incomplete drive coverage");
++Check(DiagnosticMeasurements.LowestCompleteDrivePercent(Array.Empty<FixedDriveProfile>()) is null, "empty drive coverage");
++Check(DiagnosticMeasurements.LowestCompleteDrivePercent(new[] { Drive(double.NaN) }) is null, "nonfinite drive rejected");
++Check(DiagnosticMeasurements.LowestCompleteDrivePercent(new[] { Drive(-1) }) is null, "out of range drive rejected");
++Check(new DiagnosticMeasurements(null, null, null).ToObservations().Count == 0, "unavailable omitted");
++Check(new DiagnosticMeasurements(double.PositiveInfinity, -0.1, 101).ToObservations().Count == 0, "invalid omitted");
++var boundaries = new DiagnosticMeasurements(0, 100, 0).ToObservations();
++Check(boundaries.Count == 3 && boundaries["memory_pct"] == 100, "inclusive percentage boundaries");
++var old = CultureInfo.CurrentCulture;
++try
++{
++    CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("de-DE");
++    Check(new DiagnosticMeasurements(94.9, 84.9, 4.99).ToObservations().SequenceEqual(projected), "culture invariant typed values");
++}
++finally { CultureInfo.CurrentCulture = old; }
++Console.WriteLine($"MEASUREMENT_CHECKS_PASSED={passed}");
+--- /dev/null
++++ b/tests/SignalScan.MeasurementChecks/SignalScan.MeasurementChecks.csproj
+@@ -0,0 +1,12 @@
++<Project Sdk="Microsoft.NET.Sdk">
++  <PropertyGroup>
++    <OutputType>Exe</OutputType>
++    <TargetFramework>net8.0</TargetFramework>
++    <ImplicitUsings>enable</ImplicitUsings>
++    <Nullable>enable</Nullable>
++  </PropertyGroup>
++  <ItemGroup>
++    <Compile Include="../../src/SignalScan.TechnicianConsole/Models/FixedDriveProfile.cs" Link="FixedDriveProfile.cs" />
++    <Compile Include="../../src/SignalScan.TechnicianConsole/Models/DiagnosticMeasurements.cs" Link="DiagnosticMeasurements.cs" />
++  </ItemGroup>
++</Project>

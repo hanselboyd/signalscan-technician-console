@@ -43,20 +43,88 @@
 +    public DiagnosticMeasurements? Measurements { get; init; }
      public HealthStatus OverallStatus { get; init; } = HealthStatus.ReviewRequired;
  }
+--- /dev/null
++++ b/src/SignalScan.TechnicianConsole/Services/DiskMeasurementReview.cs
+@@ -0,0 +1,18 @@
++using SignalScan.TechnicianConsole.Models;
++
++namespace SignalScan.TechnicianConsole.Services;
++
++// Single complete-coverage measurement shared by the display, finding, and typed projection.
++public sealed class DiskMeasurementReview
++{
++    private DiskMeasurementReview(double? percent) => Percent = percent;
++
++    public double? Percent { get; }
++    public HealthStatus Status => PerformanceFindingEvaluator.EvaluateDiskFree(Percent);
++    public string DisplayText => Percent is double value
++        ? $"Lowest fixed-drive free space: {value:0.00}% (rounded; status uses unrounded measurement)."
++        : "Fixed-drive free percentage is unavailable (coverage missing or incomplete).";
++
++    public static DiskMeasurementReview FromDrives(IReadOnlyList<FixedDriveProfile> drives) =>
++        new(DiagnosticMeasurements.LowestCompleteDrivePercent(drives));
++}
 --- a/src/SignalScan.TechnicianConsole/Services/PerformanceCollector.cs
 +++ b/src/SignalScan.TechnicianConsole/Services/PerformanceCollector.cs
-@@ -42,7 +42,9 @@
+@@ -20,14 +20,14 @@
+         var ramUsedPercent = CalculateRamUsedPercent(memory);
+         var startupAppCount = CountStartupApps();
+         var processCount = SafeProcessCount();
+-        var lowestDiskFreePercent = GetLowestFixedDriveFreePercent(profile.FixedDrives);
++        var diskReview = DiskMeasurementReview.FromDrives(profile.FixedDrives);
+         var uptime = TimeSpan.FromMilliseconds(Environment.TickCount64);
+ 
+         var snapshot = new PerformanceSnapshot(
+             CpuUsage: FormatPercent(cpuPercent),
+             RamUsage: FormatPercent(ramUsedPercent),
+             RamAvailable: memory.AvailablePhysicalBytes > 0 ? DiagnosticValueFormatter.FormatBytes(memory.AvailablePhysicalBytes) : DiagnosticValueFormatter.Unavailable,
+-            DiskFreeEvaluation: FormatDiskFreeEvaluation(lowestDiskFreePercent),
++            DiskFreeEvaluation: diskReview.DisplayText,
+             StartupAppCount: startupAppCount?.ToString() ?? DiagnosticValueFormatter.Unavailable,
+             ProcessCount: processCount?.ToString() ?? DiagnosticValueFormatter.Unavailable,
+             UptimeIndicator: DiagnosticValueFormatter.FormatUptime(uptime));
+@@ -36,13 +36,14 @@
+         {
+             new("Performance", "CPU usage snapshot", PerformanceFindingEvaluator.EvaluateCpu(cpuPercent), cpuPercent is null ? "CPU usage snapshot is unavailable." : $"Approximate CPU usage at scan time: {cpuPercent:0}%."),
+             new("Performance", "RAM usage snapshot", PerformanceFindingEvaluator.EvaluateRam(ramUsedPercent), ramUsedPercent is null ? "RAM usage snapshot is unavailable." : $"Approximate RAM usage at scan time: {ramUsedPercent:0}%. Available RAM: {snapshot.RamAvailable}."),
+-            new("Performance", "Disk free percentage", PerformanceFindingEvaluator.EvaluateDiskFree(lowestDiskFreePercent), snapshot.DiskFreeEvaluation),
++            new("Performance", "Disk free percentage", diskReview.Status, snapshot.DiskFreeEvaluation),
+             new("Performance", "Startup app count", PerformanceFindingEvaluator.EvaluateStartupCount(startupAppCount), startupAppCount is null ? "Startup app count is unavailable." : $"{startupAppCount} startup entries were visible in read-only registry locations."),
+             new("Performance", "Visible running process count", PerformanceFindingEvaluator.EvaluateProcessCount(processCount), processCount is null ? "Process count is unavailable." : $"{processCount} processes were visible to the current user."),
              new("Performance", "Uptime/reboot attention indicator", PerformanceFindingEvaluator.EvaluateUptime(uptime), BuildUptimeDetails(uptime))
          };
  
 -        return new PerformanceScan(snapshot, findings);
-+        var measurements = new DiagnosticMeasurements(cpuPercent, ramUsedPercent,
-+            DiagnosticMeasurements.LowestCompleteDrivePercent(profile.FixedDrives));
++        var measurements = new DiagnosticMeasurements(cpuPercent, ramUsedPercent, diskReview.Percent);
 +        return new PerformanceScan(snapshot, findings, measurements);
      }
  
      private static double? TryGetCpuUsageSnapshot()
-@@ -193,4 +195,5 @@
+@@ -121,23 +122,6 @@
+         return Math.Clamp((double)used * 100 / memory.TotalPhysicalBytes, 0, 100);
+     }
+ 
+-    private static double? GetLowestFixedDriveFreePercent(IReadOnlyList<FixedDriveProfile> fixedDrives)
+-    {
+-        var percentages = fixedDrives
+-            .Select(drive => PerformanceFindingEvaluator.ParsePercent(drive.FreePercent))
+-            .Where(percent => percent.HasValue)
+-            .Select(percent => percent!.Value)
+-            .ToArray();
+-
+-        return percentages.Length == 0 ? null : percentages.Min();
+-    }
+-
+-    private static string FormatDiskFreeEvaluation(double? lowestDiskFreePercent)
+-    {
+-        if (lowestDiskFreePercent is null) return "Fixed-drive free percentage is unavailable.";
+-        return $"Lowest fixed-drive free space: {lowestDiskFreePercent:0}%.";
+-    }
+-
+     private static string BuildUptimeDetails(TimeSpan uptime)
+     {
+         var formatted = DiagnosticValueFormatter.FormatUptime(uptime);
+@@ -193,4 +177,5 @@
  
  public sealed record PerformanceScan(
      PerformanceSnapshot Snapshot,
@@ -98,9 +166,10 @@
          {
 --- /dev/null
 +++ b/tests/SignalScan.MeasurementChecks/Program.cs
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,60 @@
 +using System.Globalization;
 +using SignalScan.TechnicianConsole.Models;
++using SignalScan.TechnicianConsole.Services;
 +
 +int passed = 0;
 +void Check(bool condition, string label)
@@ -132,10 +201,35 @@
 +    Check(new DiagnosticMeasurements(94.9, 84.9, 4.99).ToObservations().SequenceEqual(projected), "culture invariant typed values");
 +}
 +finally { CultureInfo.CurrentCulture = old; }
++var conflictingDisplay = new FixedDriveProfile("synthetic", "synthetic", "synthetic", "synthetic", "99%", 4.99);
++var completeReview = DiskMeasurementReview.FromDrives(new[] { conflictingDisplay, Drive(30) });
++Check(completeReview.Percent == 4.99, "disk review ignores rounded display source");
++Check(completeReview.Status == HealthStatus.Critical, "raw 4.99 critical");
++Check(new DiagnosticMeasurements(null, null, completeReview.Percent).ToObservations()["disk_free_pct"] == 4.99, "disk review typed parity");
++var incompleteReview = DiskMeasurementReview.FromDrives(new[] { Drive(4.99), Drive(null) });
++Check(incompleteReview.Percent is null, "partial coverage review unavailable");
++Check(incompleteReview.Status == HealthStatus.ReviewRequired, "partial coverage review required");
++Check(incompleteReview.DisplayText.Contains("unavailable", StringComparison.Ordinal), "partial coverage display unavailable");
++Check(!new DiagnosticMeasurements(null, null, incompleteReview.Percent).ToObservations().ContainsKey("disk_free_pct"), "partial coverage projection omitted");
++var emptyReview = DiskMeasurementReview.FromDrives(Array.Empty<FixedDriveProfile>());
++Check(emptyReview.Status == HealthStatus.ReviewRequired && emptyReview.Percent is null, "empty coverage review required");
++Check(DiskMeasurementReview.FromDrives(new[] { Drive(double.PositiveInfinity) }).Status == HealthStatus.ReviewRequired, "nonfinite coverage review required");
++Check(DiskMeasurementReview.FromDrives(new[] { Drive(0) }).Status == HealthStatus.Critical, "zero free critical");
++Check(DiskMeasurementReview.FromDrives(new[] { Drive(5) }).Status == HealthStatus.AttentionNeeded, "5 percent threshold");
++Check(DiskMeasurementReview.FromDrives(new[] { Drive(14.99) }).Status == HealthStatus.AttentionNeeded, "14.99 percent threshold");
++Check(DiskMeasurementReview.FromDrives(new[] { Drive(15) }).Status == HealthStatus.Good, "15 percent threshold");
++var before = CultureInfo.CurrentCulture;
++try
++{
++    CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("de-DE");
++    Check(completeReview.DisplayText.Contains("4,99%", StringComparison.Ordinal), "localized display retained");
++    Check(completeReview.DisplayText.Contains("unrounded", StringComparison.Ordinal) && completeReview.Status == HealthStatus.Critical, "rounding disclosed and raw status retained");
++}
++finally { CultureInfo.CurrentCulture = before; }
 +Console.WriteLine($"MEASUREMENT_CHECKS_PASSED={passed}");
 --- /dev/null
 +++ b/tests/SignalScan.MeasurementChecks/SignalScan.MeasurementChecks.csproj
-@@ -0,0 +1,12 @@
+@@ -0,0 +1,16 @@
 +<Project Sdk="Microsoft.NET.Sdk">
 +  <PropertyGroup>
 +    <OutputType>Exe</OutputType>
@@ -146,5 +240,9 @@
 +  <ItemGroup>
 +    <Compile Include="../../src/SignalScan.TechnicianConsole/Models/FixedDriveProfile.cs" Link="FixedDriveProfile.cs" />
 +    <Compile Include="../../src/SignalScan.TechnicianConsole/Models/DiagnosticMeasurements.cs" Link="DiagnosticMeasurements.cs" />
++    <Compile Include="../../src/SignalScan.TechnicianConsole/Models/HealthStatus.cs" Link="HealthStatus.cs" />
++    <Compile Include="../../src/SignalScan.TechnicianConsole/Services/DiagnosticValueFormatter.cs" Link="DiagnosticValueFormatter.cs" />
++    <Compile Include="../../src/SignalScan.TechnicianConsole/Services/PerformanceFindingEvaluator.cs" Link="PerformanceFindingEvaluator.cs" />
++    <Compile Include="../../src/SignalScan.TechnicianConsole/Services/DiskMeasurementReview.cs" Link="DiskMeasurementReview.cs" />
 +  </ItemGroup>
 +</Project>

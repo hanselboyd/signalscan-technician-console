@@ -1,3 +1,14 @@
+--- a/src/SignalScan.TechnicianConsole/MainWindow.xaml
++++ b/src/SignalScan.TechnicianConsole/MainWindow.xaml
+@@ -203,7 +203,7 @@
+                   </StackPanel>
+                   <StackPanel Margin="0,0,12,12">
+                     <TextBlock Text="Event Logs" Foreground="#5D6B7F" />
+-                    <TextBlock x:Name="EventLogSummaryTextBlock" Text="Unavailable" FontSize="18" FontWeight="Bold" />
++                    <TextBlock x:Name="EventLogSummaryTextBlock" Text="Unavailable" FontSize="18" FontWeight="Bold" TextWrapping="Wrap" />
+                   </StackPanel>
+                   <StackPanel Margin="0,0,12,12">
+                     <TextBlock Text="Disk Health" Foreground="#5D6B7F" />
 --- /dev/null
 +++ b/src/SignalScan.TechnicianConsole/Models/DiagnosticMeasurements.cs
 @@ -0,0 +1,24 @@
@@ -64,6 +75,254 @@
 +    public static DiskMeasurementReview FromDrives(IReadOnlyList<FixedDriveProfile> drives) =>
 +        new(DiagnosticMeasurements.LowestCompleteDrivePercent(drives));
 +}
+--- /dev/null
++++ b/src/SignalScan.TechnicianConsole/Services/EventCorrelationReview.cs
+@@ -0,0 +1,141 @@
++using SignalScan.TechnicianConsole.Models;
++
++namespace SignalScan.TechnicianConsole.Services;
++
++// Metadata only: no event message, account, computer name, event XML or payload.
++public sealed record LocalEventObservation(string Channel, string Provider, int EventId, byte Level, long RecordId, DateTimeOffset Time);
++public enum EventReadState { Exhausted, RecordCap, BudgetReached, Unavailable }
++public sealed record EventChannelRead(string Channel, EventReadState State, IReadOnlyList<LocalEventObservation> Records, int RejectedMetadata = 0);
++public sealed record EventSignature(string Channel, string Provider, int EventId, byte Level, int Count);
++public sealed record PossibleShutdownPair(long KernelPowerRecordId, long EventLogRecordId, TimeSpan Gap);
++
++public sealed class EventCorrelationReview
++{
++    public const int PerChannelRecordCap = 5000;
++    public static readonly TimeSpan PairWindow = TimeSpan.FromSeconds(60); // provisional policy
++    public required int CriticalCount { get; init; }
++    public required int ErrorCount { get; init; }
++    public required int WarningCount { get; init; }
++    public required int RejectedMetadata { get; init; }
++    public required EventReadState SystemState { get; init; }
++    public required EventReadState ApplicationState { get; init; }
++    public required IReadOnlyList<EventSignature> Signatures { get; init; }
++    public required IReadOnlyList<PossibleShutdownPair> Pairs { get; init; }
++    public required int AmbiguousRecords { get; init; }
++    public bool QueryExhausted => SystemState == EventReadState.Exhausted && ApplicationState == EventReadState.Exhausted && RejectedMetadata == 0;
++    public int ObservedCount => CriticalCount + ErrorCount + WarningCount;
++    public int UnpairedCount => ObservedCount - 2 * Pairs.Count;
++    public bool PriorityHumanReview => CriticalCount > 0;
++
++    // Historical event count/level is not a diagnosis or a present health measurement.
++    public HealthStatus Status => PriorityHumanReview ? HealthStatus.AttentionNeeded :
++        !QueryExhausted || ObservedCount == 0 ? HealthStatus.ReviewRequired : HealthStatus.AttentionNeeded;
++
++    public string DisplayText =>
++        $"7-day query: observed {CriticalCount} critical, {ErrorCount} errors, {WarningCount} warnings; " +
++        (QueryExhausted ? "queries exhausted (retention not verified)" : "incomplete coverage") +
++        (PriorityHumanReview ? "; priority human review" : "; human review");
++
++    // Only aggregate counts/state cross the local collector's presentation/export boundary.
++    public string Details =>
++        $"System query: {SystemState}; Application query: {ApplicationState}; unusable/duplicate metadata: {RejectedMetadata}. " +
++        $"Observed {CriticalCount} critical, {ErrorCount} errors, {WarningCount} warnings across {Signatures.Count} distinct signatures. " +
++        (QueryExhausted
++            ? $"Possible shared shutdown pairs: {Pairs.Count}; ambiguous shutdown records: {AmbiguousRecords}; unpaired records: {UnpairedCount}. "
++            : "Shutdown pairing withheld due to incomplete query evidence. ") +
++        "The 60-second temporal pairing policy requires mutually unique counterparts in observed data; retention, boot identity and cause are unverified. " +
++        "Historical levels and signature counts do not establish current system health. No events cleared or repair actions performed.";
++
++    private static bool Valid(LocalEventObservation e, string channel, DateTimeOffset start, DateTimeOffset end) =>
++        e is not null && e.Channel == channel && e.Provider is { Length: > 0 and <= 256 } &&
++        !e.Provider.Any(char.IsControl) && e.EventId is >= 0 and <= 65535 &&
++        e.Level is >= 1 and <= 3 && e.RecordId > 0 && e.Time >= start && e.Time <= end;
++
++    private static bool IsPower(LocalEventObservation e) =>
++        e.Channel == "System" && e.Provider == "Microsoft-Windows-Kernel-Power" && e.EventId == 41 && e.Level == 1;
++
++    private static bool IsShutdown(LocalEventObservation e) =>
++        e.Channel == "System" && e.Provider == "EventLog" && e.EventId == 6008 && e.Level == 2;
++
++    private static int Bound(LocalEventObservation[] events, DateTimeOffset time, bool inclusive)
++    {
++        int lo = 0, hi = events.Length;
++        while (lo < hi)
++        {
++            int mid = lo + (hi - lo) / 2;
++            if (events[mid].Time < time || (inclusive && events[mid].Time == time)) lo = mid + 1;
++            else hi = mid;
++        }
++        return lo;
++    }
++
++    private static (int Lo, int Hi) Range(LocalEventObservation[] events, DateTimeOffset t) =>
++        (Bound(events, t - PairWindow, false), Bound(events, t + PairWindow, true));
++
++    public static EventCorrelationReview Analyze(EventChannelRead system, EventChannelRead application,
++        DateTimeOffset start, DateTimeOffset end)
++    {
++        if (system.Channel != "System" || application.Channel != "Application" ||
++            end - start != TimeSpan.FromDays(7) ||
++            start <= DateTimeOffset.MinValue.AddMinutes(1) || end >= DateTimeOffset.MaxValue.AddMinutes(-1))
++            throw new ArgumentException("A single two-channel seven-day query window is required.");
++        if (system.Records.Count > PerChannelRecordCap || application.Records.Count > PerChannelRecordCap ||
++            system.RejectedMetadata < 0 || system.RejectedMetadata > PerChannelRecordCap ||
++            application.RejectedMetadata < 0 || application.RejectedMetadata > PerChannelRecordCap ||
++            !Enum.IsDefined(system.State) || !Enum.IsDefined(application.State))
++            throw new ArgumentException("Invalid bounded channel input.");
++
++        var rows = new List<LocalEventObservation>();
++        int rejected = system.RejectedMetadata + application.RejectedMetadata;
++        foreach (var channel in new[] { system, application })
++        {
++            // Remove *all* versions of conflicting/duplicate record IDs rather than select arbitrarily.
++            var duplicates = channel.Records.Where(e => e is not null).GroupBy(e => e.RecordId)
++                .Where(g => g.Count() > 1).Select(g => g.Key).ToHashSet();
++            foreach (var e in channel.Records)
++            {
++                if (!Valid(e, channel.Channel, start, end) || duplicates.Contains(e.RecordId)) rejected++;
++                else rows.Add(e);
++            }
++        }
++
++        rows = rows.OrderBy(e => e.Time).ThenBy(e => e.Channel, StringComparer.Ordinal).ThenBy(e => e.RecordId).ToList();
++        var signatures = rows.GroupBy(e => (e.Channel, e.Provider, e.EventId, e.Level))
++            .Select(g => new EventSignature(g.Key.Channel, g.Key.Provider, g.Key.EventId, g.Key.Level, g.Count()))
++            .OrderByDescending(g => g.Count).ThenBy(g => g.Channel, StringComparer.Ordinal)
++            .ThenBy(g => g.Provider, StringComparer.Ordinal).ThenBy(g => g.EventId).ThenBy(g => g.Level).ToArray();
++        var pairs = new List<PossibleShutdownPair>();
++        var ambiguous = new HashSet<long>();
++        if (system.State == EventReadState.Exhausted && application.State == EventReadState.Exhausted && rejected == 0)
++        {
++            var left = rows.Where(IsPower).ToArray();
++            var right = rows.Where(IsShutdown).ToArray();
++            foreach (var e in left)
++            {
++                var (lo, hi) = Range(right, e.Time);
++                if (hi - lo > 1) { ambiguous.Add(e.RecordId); continue; }
++                if (lo == hi) continue;
++                var f = right[lo];
++                var (backLo, backHi) = Range(left, f.Time);
++                if (backHi - backLo != 1) { ambiguous.Add(e.RecordId); ambiguous.Add(f.RecordId); continue; }
++                pairs.Add(new PossibleShutdownPair(e.RecordId, f.RecordId, (e.Time - f.Time).Duration()));
++            }
++            foreach (var f in right)
++            {
++                var (lo, hi) = Range(left, f.Time);
++                if (hi - lo > 1) ambiguous.Add(f.RecordId);
++                else if (hi - lo == 1)
++                {
++                    var (backLo, backHi) = Range(right, left[lo].Time);
++                    if (backHi - backLo > 1) ambiguous.Add(f.RecordId);
++                }
++            }
++        }
++        return new EventCorrelationReview {
++            CriticalCount = rows.Count(e => e.Level == 1), ErrorCount = rows.Count(e => e.Level == 2),
++            WarningCount = rows.Count(e => e.Level == 3), RejectedMetadata = rejected,
++            SystemState = system.State, ApplicationState = application.State,
++            Signatures = signatures, Pairs = pairs.AsReadOnly(), AmbiguousRecords = ambiguous.Count
++        };
++    }
++}
+--- a/src/SignalScan.TechnicianConsole/Services/MaintenanceCollector.cs
++++ b/src/SignalScan.TechnicianConsole/Services/MaintenanceCollector.cs
+@@ -1,4 +1,3 @@
+-using System.Diagnostics.Eventing.Reader;
+ using System.Management;
+ using Microsoft.Win32;
+ using SignalScan.TechnicianConsole.Models;
+@@ -13,7 +12,7 @@
+     {
+         var pendingReboot = GetPendingRebootStatus();
+         var updateInfo = GetWindowsUpdateInfo();
+-        var eventLogSummary = GetEventLogWarningErrorSummary();
++        var eventLogSummary = GetEventLogReview();
+         var diskHealth = GetDiskHealthStatus();
+ 
+         var snapshot = new MaintenanceSnapshot(
+@@ -28,7 +27,7 @@
+         {
+             new("Maintenance", "Pending reboot", pendingReboot.Status, pendingReboot.Details),
+             new("Maintenance", "Windows Update status", updateInfo.FindingStatus, updateInfo.Details),
+-            new("Maintenance", "Event log warning/error summary", eventLogSummary.Status, eventLogSummary.Details),
++            new("Maintenance", "Event log correlation review", eventLogSummary.Status, eventLogSummary.Details),
+             new("Maintenance", "Disk health status", diskHealth.Status, diskHealth.Details)
+         };
+ 
+@@ -121,60 +120,18 @@
+         }
+     }
+ 
+-    private static MaintenanceCheckResult GetEventLogWarningErrorSummary()
+-    {
+-        try
+-        {
+-            var system = CountWarningAndErrorEvents("System");
+-            var application = CountWarningAndErrorEvents("Application");
+-            var totalErrors = system.Errors + application.Errors;
+-            var totalWarnings = system.Warnings + application.Warnings;
+-            var display = $"Last 7 days: {totalErrors} errors, {totalWarnings} warnings";
+-            var details = $"Read-only Event Log summary for System and Application logs over the last 7 days. System: {system.Errors} errors, {system.Warnings} warnings. Application: {application.Errors} errors, {application.Warnings} warnings. No logs were cleared.";
+-
+-            var status = totalErrors switch
+-            {
+-                >= 50 => HealthStatus.Critical,
+-                > 0 => HealthStatus.AttentionNeeded,
+-                _ when totalWarnings > 0 => HealthStatus.AttentionNeeded,
+-                _ => HealthStatus.Good
+-            };
+-
+-            return new MaintenanceCheckResult(display, status, details);
+-        }
+-        catch (Exception ex)
+-        {
+-            return Unavailable("Event log warning/error summary unavailable.", ex);
+-        }
+-    }
+-
+-    private static EventLogCounts CountWarningAndErrorEvents(string logName)
+-    {
+-        const long sevenDaysMilliseconds = 7L * 24L * 60L * 60L * 1000L;
+-        var query = new EventLogQuery(
+-            logName,
+-            PathType.LogName,
+-            $"*[System[(Level=2 or Level=3) and TimeCreated[timediff(@SystemTime) <= {sevenDaysMilliseconds}]]]");
+-
+-        var errors = 0;
+-        var warnings = 0;
+-        using var reader = new EventLogReader(query);
+-        for (var record = reader.ReadEvent(); record is not null; record = reader.ReadEvent())
+-        {
+-            using (record)
+-            {
+-                if (record.Level == 2)
+-                {
+-                    errors++;
+-                }
+-                else if (record.Level == 3)
+-                {
+-                    warnings++;
+-                }
+-            }
+-        }
+-
+-        return new EventLogCounts(errors, warnings);
++    private static MaintenanceCheckResult GetEventLogReview()
++    {
++        try
++        {
++            var review = WindowsEventReviewCollector.Collect();
++            return new MaintenanceCheckResult(review.DisplayText, review.Status, review.Details);
++        }
++        catch (Exception)
++        {
++            return new MaintenanceCheckResult(DiagnosticValueFormatter.Unavailable, HealthStatus.ReviewRequired,
++                "Event review unavailable. No events cleared or repair actions performed.");
++        }
+     }
+ 
+     private static MaintenanceCheckResult GetDiskHealthStatus()
+@@ -269,5 +226,4 @@
+ 
+     private sealed record WindowsUpdateInfo(string Status, string StatusDate, string LastSuccessfulInstall, HealthStatus FindingStatus, string Details);
+ 
+-    private sealed record EventLogCounts(int Errors, int Warnings);
+ }
 --- a/src/SignalScan.TechnicianConsole/Services/PerformanceCollector.cs
 +++ b/src/SignalScan.TechnicianConsole/Services/PerformanceCollector.cs
 @@ -20,14 +20,14 @@
@@ -165,8 +424,80 @@
          catch
          {
 --- /dev/null
++++ b/src/SignalScan.TechnicianConsole/Services/WindowsEventReviewCollector.cs
+@@ -0,0 +1,69 @@
++using System.Diagnostics;
++using System.Diagnostics.Eventing.Reader;
++using System.Globalization;
++
++namespace SignalScan.TechnicianConsole.Services;
++
++// Native local query only. No FormatDescription, ToXml, Properties, machine/user names, remote session or writes.
++public static class WindowsEventReviewCollector
++{
++    private static readonly TimeSpan ChannelBudget = TimeSpan.FromSeconds(10);
++
++    public static EventCorrelationReview Collect()
++    {
++        var end = DateTimeOffset.UtcNow;
++        // Whole-second UTC endpoints, one fixed window shared by two sequential channels.
++        end = new DateTimeOffset(end.Ticks - end.Ticks % TimeSpan.TicksPerSecond, TimeSpan.Zero);
++        var start = end.AddDays(-7);
++        var system = Read("System", start, end);
++        var application = Read("Application", start, end);
++        return EventCorrelationReview.Analyze(system, application, start, end);
++    }
++
++    private static EventChannelRead Read(string channel, DateTimeOffset start, DateTimeOffset end)
++    {
++        var records = new List<LocalEventObservation>();
++        int rejected = 0;
++        var elapsed = Stopwatch.StartNew();
++        // Direct XPath, not XML; date bounds are generated from local UTC, not caller text.
++        string from = start.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
++        string to = end.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
++        string xpath = $"*[System[(Level=1 or Level=2 or Level=3) and TimeCreated[@SystemTime >= '{from}' and @SystemTime <= '{to}']]]";
++        EventChannelRead Result(EventReadState state) => new(channel, state, records.AsReadOnly(), rejected);
++        try
++        {
++            var query = new EventLogQuery(channel, PathType.LogName, xpath) { ReverseDirection = true, TolerateQueryErrors = false };
++            using var reader = new EventLogReader(query);
++            // Budget is best effort: checks between reads; constructor/property getters/Dispose can take longer.
++            for (int seen = 0; seen < EventCorrelationReview.PerChannelRecordCap; seen++)
++            {
++                var remaining = ChannelBudget - elapsed.Elapsed;
++                if (remaining <= TimeSpan.Zero) return Result(EventReadState.BudgetReached);
++                using var record = reader.ReadEvent(remaining);
++                if (elapsed.Elapsed >= ChannelBudget) return Result(EventReadState.BudgetReached);
++                if (record is null) return Result(EventReadState.Exhausted);
++                try
++                {
++                    var time = record.TimeCreated;
++                    var recordId = record.RecordId;
++                    var level = record.Level;
++                    var provider = record.ProviderName;
++                    if (time is null || recordId is null || level is null || string.IsNullOrWhiteSpace(provider) ||
++                        record.LogName != channel ||
++                        (time.Value.Kind != DateTimeKind.Utc &&
++                        (TimeZoneInfo.Local.IsAmbiguousTime(time.Value) || TimeZoneInfo.Local.IsInvalidTime(time.Value))))
++                    { rejected++; continue; }
++                    records.Add(new LocalEventObservation(channel, provider, record.Id, level.Value, recordId.Value,
++                        new DateTimeOffset(time.Value.ToUniversalTime())));
++                }
++                catch (Exception) { rejected++; } // retain other observations; never surface raw exceptions
++            }
++            // Conservative: at the cap, do not issue another read to establish exhaustion.
++            return Result(EventReadState.RecordCap);
++        }
++        catch (Exception)
++        {
++            return Result(elapsed.Elapsed >= ChannelBudget ? EventReadState.BudgetReached : EventReadState.Unavailable);
++        }
++    }
++}
+--- /dev/null
 +++ b/tests/SignalScan.MeasurementChecks/Program.cs
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,129 @@
 +using System.Globalization;
 +using SignalScan.TechnicianConsole.Models;
 +using SignalScan.TechnicianConsole.Services;
@@ -227,9 +558,78 @@
 +}
 +finally { CultureInfo.CurrentCulture = before; }
 +Console.WriteLine($"MEASUREMENT_CHECKS_PASSED={passed}");
++
++// TH-REMOTE-013: independent synthetic event correlation checks; no native queries.
++passed = 0;
++var windowStart = new DateTimeOffset(2025, 2, 1, 0, 0, 0, TimeSpan.Zero);
++var windowEnd = windowStart.AddDays(7);
++LocalEventObservation P(long key, double seconds) =>
++    new("System", "Microsoft-Windows-Kernel-Power", 41, 1, key, windowStart.AddSeconds(seconds));
++LocalEventObservation L(long key, double seconds) =>
++    new("System", "EventLog", 6008, 2, key, windowStart.AddSeconds(seconds));
++LocalEventObservation S(long key, double seconds) =>
++    new("System", "Service Control Manager", 7000, 2, key, windowStart.AddSeconds(seconds));
++EventCorrelationReview Review(LocalEventObservation[] sys, LocalEventObservation[]? app = null,
++    EventReadState sysState = EventReadState.Exhausted, EventReadState appState = EventReadState.Exhausted,
++    int rejected = 0) =>
++    EventCorrelationReview.Analyze(new("System", sysState, sys, rejected),
++        new("Application", appState, app ?? Array.Empty<LocalEventObservation>()), windowStart, windowEnd);
++var empty = Review([]);
++Check(empty.Status == HealthStatus.ReviewRequired && empty.QueryExhausted, "empty retained query not proof of health");
++var one = Review([P(1, 100), L(2, 119)]);
++Check(one.Pairs.Count == 1 && one.Pairs[0].Gap.TotalSeconds == 19, "unique temporal pair");
++Check(one.CriticalCount == 1 && one.ErrorCount == 1 && one.WarningCount == 0, "distinct Windows levels retained");
++Check(one.PriorityHumanReview && one.Status == HealthStatus.AttentionNeeded, "critical event triggers priority review not health verdict");
++Check(one.ObservedCount == 2 && one.UnpairedCount == 0, "pair retains both input occurrences");
++var three = Review([P(1, 100), L(2, 112), P(3, 1000), L(4, 1040), P(5, 2000), L(6, 2021)]);
++Check(three.Pairs.Count == 3 && three.ObservedCount == 6, "three distinct synthetic candidate pairs");
++Check(Review([L(2, 100), P(1, 120)]).Pairs.Count == 1, "reverse timestamp ordering allowed");
++Check(Review([P(1, 100), L(2, 160)]).Pairs.Count == 1, "inclusive sixty second window");
++Check(Review([P(1, 100), L(2, 160.001)]).Pairs.Count == 0, "beyond window not paired");
++Check(Review([P(1, 100), L(2, 100)]).Pairs.Count == 1, "simultaneous timestamps preserved");
++var ambiguousOne = Review([P(1, 100), L(2, 110), L(3, 130)]);
++Check(ambiguousOne.Pairs.Count == 0 && ambiguousOne.AmbiguousRecords == 3 && ambiguousOne.UnpairedCount == 3, "one to many ambiguity");
++var ambiguousMany = Review([P(1, 100), P(2, 110), L(3, 130)]);
++Check(ambiguousMany.Pairs.Count == 0 && ambiguousMany.AmbiguousRecords == 3, "many to one ambiguity");
++Check(Review([P(1, 100), P(2, 110), L(3, 120), L(4, 130)]).AmbiguousRecords == 4, "many to many ambiguity");
++var mixed = Review([L(5, 1050), P(4, 1000), L(3, 130), P(1, 100), L(2, 110)]);
++Check(mixed.Pairs.Count == 1 && mixed.UnpairedCount == 3 && mixed.AmbiguousRecords == 3, "independent pair survives separate ambiguity");
++Check(Review([P(1, 100), L(2, 110) with { Provider = "Unrelated" }]).Pairs.Count == 0, "wrong provider not paired");
++Check(Review([P(1, 100) with { Level = 2 }, L(2, 110)]).Pairs.Count == 0, "wrong severity not paired");
++Check(Review([P(1, 100)], [L(2, 110) with { Channel = "Application" }]).Pairs.Count == 0, "wrong channel not paired");
++var partial = Review([P(1, 100), L(2, 110)], sysState: EventReadState.RecordCap);
++Check(!partial.QueryExhausted && partial.Pairs.Count == 0 && partial.PriorityHumanReview && partial.ObservedCount == 2, "partial system retains evidence and withholds pairing");
++Check(!Review([P(1, 100), L(2, 110)], appState: EventReadState.Unavailable).QueryExhausted &&
++    Review([P(1, 100), L(2, 110)], appState: EventReadState.Unavailable).Pairs.Count == 0, "missing application withholds pairing");
++Check(Review([S(1, 100)], sysState: EventReadState.BudgetReached).Status == HealthStatus.ReviewRequired, "partial error coverage review required");
++Check(Review([], appState: EventReadState.Unavailable).Status == HealthStatus.ReviewRequired, "unavailable query not healthy");
++var duplicate = Review([P(1, 100), L(1, 110), S(2, 120)]);
++Check(!duplicate.QueryExhausted && duplicate.RejectedMetadata == 2 && duplicate.ObservedCount == 1, "both duplicate identities rejected");
++Check(Review([S(1, 100)], [S(1, 110) with { Channel = "Application" }]).ObservedCount == 2, "record identities scoped per channel");
++var invalidMeta = Review([P(1, 100), L(2, 110)], rejected: 1);
++Check(!invalidMeta.QueryExhausted && invalidMeta.Pairs.Count == 0 && invalidMeta.RejectedMetadata == 1, "rejected metadata withholds pairing");
++Check(Review([S(1, -1), S(2, 604801), S(3, 0), S(4, 604800)]).ObservedCount == 2, "fixed window includes boundaries and rejects outside");
++Check(Review([S(1, 100) with { Level = 0 }, S(2, 101) with { Provider = "" }, S(3, 102) with { RecordId = 0 }]).RejectedMetadata == 3, "invalid severity provider identity rejected");
++var numerous = Review(Enumerable.Range(1, 150).Select(i => S(i, i)).ToArray());
++Check(numerous.ErrorCount == 150 && numerous.Signatures.Count == 1 && numerous.Status != HealthStatus.Critical, "high error count alone not critical");
++Check(Review([S(1, 100) with { Level = 3 }]).WarningCount == 1, "warnings retained");
++Check(Review([S(1, 100), S(2, 110) with { EventId = 7009 }]).Signatures.Count == 2, "frequency groups not conflated");
++Check(Review([S(1, 100) with { Provider = "SyntheticPrivateProvider" }]).Details.Contains("distinct signatures") &&
++    !Review([S(1, 100) with { Provider = "SyntheticPrivateProvider" }]).Details.Contains("SyntheticPrivateProvider"), "display/export details omit provider names");
++Check(one.Details.Contains("cause are unverified") && one.DisplayText.Contains("retention not verified"), "limitations visible");
++Check(partial.Details.Contains("withheld") && partial.DisplayText.Contains("incomplete coverage"), "partial explicit in display");
++var dense = Review(Enumerable.Range(1, 2500).Select(i => P(i, 100))
++    .Concat(Enumerable.Range(2501, 2500).Select(i => L(i, 101))).ToArray());
++Check(dense.Pairs.Count == 0 && dense.AmbiguousRecords == 5000, "bounded dense window no arbitrary pairing");
++bool oversizedRejected = false;
++try { Review(Enumerable.Range(1, 5001).Select(i => S(i, i)).ToArray()); }
++catch (ArgumentException) { oversizedRejected = true; }
++Check(oversizedRejected, "oversize input rejected");
++Check(Review([P(1,100),L(2,119), S(3, 120)]).Pairs.SequenceEqual(Review([S(3,120),L(2,119),P(1,100)]).Pairs), "input order invariant");
++Console.WriteLine($"EVENT_CORRELATION_CHECKS_PASSED={passed}");
 --- /dev/null
 +++ b/tests/SignalScan.MeasurementChecks/SignalScan.MeasurementChecks.csproj
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,17 @@
 +<Project Sdk="Microsoft.NET.Sdk">
 +  <PropertyGroup>
 +    <OutputType>Exe</OutputType>
@@ -244,5 +644,6 @@
 +    <Compile Include="../../src/SignalScan.TechnicianConsole/Services/DiagnosticValueFormatter.cs" Link="DiagnosticValueFormatter.cs" />
 +    <Compile Include="../../src/SignalScan.TechnicianConsole/Services/PerformanceFindingEvaluator.cs" Link="PerformanceFindingEvaluator.cs" />
 +    <Compile Include="../../src/SignalScan.TechnicianConsole/Services/DiskMeasurementReview.cs" Link="DiskMeasurementReview.cs" />
++    <Compile Include="../../src/SignalScan.TechnicianConsole/Services/EventCorrelationReview.cs" Link="EventCorrelationReview.cs" />
 +  </ItemGroup>
 +</Project>
